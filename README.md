@@ -26,8 +26,8 @@ Work is stored as rows in your database, and the processes that run it wake when
   cleanup job for stuck work.
 - **Stale workers.** A transaction that calls `GuardAsync` fails once the worker has lost its lease, even if the
   worker keeps running.
-- **Prompt start.** The commit of a transaction that makes work due wakes the workers at once, and work starts as capacity allows. If a wake-up is missed, it
-  starts later on a slower schedule.
+- **Prompt start.** The commit of a transaction that makes work due wakes the workers at once, and work starts as
+  capacity allows. If a wake-up is missed, it starts later on a slower schedule.
 
 Jobs, cron schedules, leases on your own tables and reconciliation all work this way.
 
