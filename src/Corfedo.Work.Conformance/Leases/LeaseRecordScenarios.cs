@@ -147,5 +147,88 @@ public abstract class LeaseRecordScenarios(ILeaseConformanceProvider provider) :
         await ran.Task.WaitAsync(TimeSpan.FromSeconds(10), Cancel);
     }
 
+    [Fact]
+    public async Task L35_AgeingAHeldLeaseThroughItsHostWakesTheHostsExpirySettlement()
+    {
+        var source = await SourceAsync(Policy(TimeSpan.FromMinutes(10), p => p with { SettleExpiry = true }));
+        var expired = new TestKey("t", 1);
+        var soon = new TestKey("t", 2);
+        await InsertAsync(source, expired, TimeSpan.Zero);
+        await InsertAsync(source, soon, TimeSpan.Zero);
+        var expiry = new ExpiryScript
+        {
+            Expired = (lease, transaction, cancellationToken) =>
+                new(Provider.JournalAsync(transaction, source.Store, $"release {lease.Key}", cancellationToken)),
+        };
+        var crashed = await ClientAsync(source);
+        await using (var transaction = await BeginAsync())
+        {
+            Assert.Equal(2, (await crashed.Operations.ClaimAsync(transaction.Work, source, [expired, soon], 2, Cancel)).Count);
+            await transaction.CommitAsync(Cancel);
+        }
+        // The settling process polls once a minute, so its idle waits are a minute long: its dispatch loop, which has no
+        // passes, waits exactly the polling interval, and the expiry pass waits for the earliest known expiry, or a poll of
+        // up to a tenth less when that is further away. With the earliest expiry 40 seconds away, a wait between 2 and
+        // 50 seconds is the expiry pass waiting for it.
+        Assert.True(await Ageing(crashed).AgeAsync(source, expired, TimeSpan.FromSeconds(560), Cancel));
+        var time = new TimerProbe();
+        var armed = time.Next(wait => wait > TimeSpan.FromSeconds(2) && wait < TimeSpan.FromSeconds(50));
+        var settler = await ProcessAsync(work =>
+        {
+            work.Services.AddSingleton(expiry);
+            work.AddLeaseSource(source, s => s.OnExpired<ScriptedExpiryHandler>());
+        }, time: time, pollingInterval: TimeSpan.FromMinutes(1));
+        await armed.WaitAsync(TimeSpan.FromSeconds(30), Cancel);
+        var ageing = RecordAgeing.ForHost(settler.Services);
+
+        // Aged past its expiry: settled at once, after which the pass polls for the other lease, ten minutes away.
+        var parked = time.Next(wait => wait >= TimeSpan.FromSeconds(50) && wait < TimeSpan.FromMinutes(1));
+        Assert.True(await ageing.AgeAsync(source, expired, TimeSpan.FromMinutes(1), Cancel));
+        await EventuallyAsync(async () => (await JournalAsync(source)).Contains($"release {expired}"), TimeSpan.FromSeconds(10),
+            "the aged lease is settled");
+        await parked.WaitAsync(TimeSpan.FromSeconds(10), Cancel);
+
+        // Aged to expire in five seconds by the store's clock: the pass waits for that expiry instead of its poll, and settles
+        // the lease when it expires.
+        var held = (await crashed.Operations.ReadAsync(source, soon, Cancel))!;
+        var rearmed = time.Next(wait => wait > TimeSpan.Zero && wait <= TimeSpan.FromSeconds(5));
+        Assert.True(await ageing.AgeAsync(source, soon, held.ExpiresAt!.Value - held.ReadAt - TimeSpan.FromSeconds(5), Cancel));
+        await rearmed.WaitAsync(TimeSpan.FromSeconds(5), Cancel);
+        Assert.DoesNotContain($"release {soon}", await JournalAsync(source));
+        await EventuallyAsync(async () => (await JournalAsync(source)).Contains($"release {soon}"), TimeSpan.FromSeconds(15),
+            "the lease aged to expire soon is settled");
+        Assert.Equal([$"release {expired}", $"release {soon}"], await JournalAsync(source));
+    }
+
+    /// <summary>The system clock, completing a waiter when a timer is created whose due time it matches.</summary>
+    private sealed class TimerProbe : TimeProvider
+    {
+        private readonly List<(Func<TimeSpan, bool> Matches, TaskCompletionSource Created)> waiters = [];
+
+        /// <summary>Completes when a timer created after this call has a due time that <paramref name="matches"/>.</summary>
+        public Task Next(Func<TimeSpan, bool> matches)
+        {
+            var created = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (waiters)
+            {
+                waiters.Add((matches, created));
+            }
+            return created.Task;
+        }
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            lock (waiters)
+            {
+                foreach (var waiter in waiters.Where(w => w.Matches(dueTime)).ToList())
+                {
+                    waiter.Created.TrySetResult();
+                    waiters.Remove(waiter);
+                }
+            }
+            return base.CreateTimer(callback, state, dueTime, period);
+        }
+    }
+
     private static RecordAgeing Ageing(TestProcess process) => new(process.Services.GetRequiredService<IWorkStore>());
 }

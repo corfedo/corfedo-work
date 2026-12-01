@@ -1,3 +1,5 @@
+using Microsoft.Extensions.DependencyInjection;
+
 namespace Corfedo.Work.Testing;
 
 /// <summary>
@@ -10,12 +12,41 @@ namespace Corfedo.Work.Testing;
 /// <remarks>
 /// It writes fields the framework owns outside of any rule; production code must not use it. Each call runs in a
 /// transaction of its own, so it waits for a transaction that holds the record's lock to end: age a record outside the
-/// test's own open transactions. A process's expiry pass learns a held lease's aged expiry at its next read, up to the
-/// polling interval or the lease duration later, since production expiries only move later; a test that waits for an
-/// aged lease's settlement runs its host with a short polling interval.
+/// test's own open transactions. A process's expiry passes learn an aged expiry at their next read, up to the polling
+/// interval or the lease duration later, since production expiries only move later. Ageing through
+/// <see cref="ForHost"/> makes that host's expiry passes read again at once, so a test that waits for an aged lease's
+/// settlement by that host needs no short polling interval.
 /// </remarks>
-public sealed class RecordAgeing(IWorkStore store)
+public sealed class RecordAgeing
 {
+    private readonly IWorkStore store;
+    private readonly WorkHost? host;
+
+    /// <summary>Ages records of <paramref name="store"/>; expiry passes learn an aged expiry at their next read.</summary>
+    public RecordAgeing(IWorkStore store)
+        : this(store, null)
+    {
+    }
+
+    private RecordAgeing(IWorkStore store, WorkHost? host)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        this.store = store;
+        this.host = host;
+    }
+
+    /// <summary>
+    /// Ages records of the store of the host whose services are <paramref name="services"/>, and makes the host's
+    /// expiry passes read again when a record of a source that settles expiry is aged by a positive span, whether or not
+    /// it holds a lease; a pass that finds nothing expired only reads. Other processes still learn an aged expiry at
+    /// their next read.
+    /// </summary>
+    public static RecordAgeing ForHost(IServiceProvider services)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        return new(services.GetRequiredService<IWorkStore>(), services.GetRequiredService<WorkHost>());
+    }
+
     /// <summary>The longest span a record is aged by, either way: what every store adds to a time in one step.</summary>
     public static readonly TimeSpan MaximumSpan = TimeSpan.FromSeconds(int.MaxValue);
 
@@ -33,7 +64,18 @@ public sealed class RecordAgeing(IWorkStore store)
         }
         return source.Job is { } job
             ? throw new ArgumentException($"Lease source {source.Name} holds jobs of definition {job.Definition}; jobs are not aged.", nameof(source))
-            : Ageing.AgeAsync(source, key, by, cancellationToken);
+            : AgeAndWakeAsync(source, key, by, cancellationToken);
+    }
+
+    private async ValueTask<bool> AgeAndWakeAsync<TKey>(LeaseSource<TKey> source, TKey key, TimeSpan by, CancellationToken cancellationToken)
+        where TKey : notnull
+    {
+        var aged = await Ageing.AgeAsync(source, key, by, cancellationToken);
+        if (aged && by > TimeSpan.Zero && source.Settles)
+        {
+            host?.WakeExpiryPasses();
+        }
+        return aged;
     }
 
     /// <inheritdoc cref="ILeaseAgeing.AgeAsync{TKey}"/>

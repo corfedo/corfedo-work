@@ -58,16 +58,18 @@ Assert.Equal(record!.RequestedRevision, record.ConvergedRevision);
 ```csharp
 using Corfedo.Work.Testing;
 
-var ageing = new RecordAgeing(host.Services.GetRequiredService<IWorkStore>());
+var ageing = RecordAgeing.ForHost(host.Services);
 await ageing.AgeAsync(Sources.Mirrors, key, lease.DueAt!.Value - lease.ReadAt, ct);  // due now
 await ageing.AgeAsync(Sources.Mirrors, key, TimeSpan.FromMinutes(5), ct);            // a 5-minute lease expired
 await ageing.AgeAsync(Sources.Mirrors, key, TimeSpan.FromHours(-1), ct);             // postponed by an hour
 ```
 
   An expired lease can be taken over once the source's takeover backoff has also passed, so age it by the lease
-  duration plus that backoff. Ageing wakes the source's dispatchers when the record has a due time. Each call commits
-  on its own, so call it outside the test's open transactions. It is for tests only: it writes the framework's fields
-  outside the rules that keep them consistent.
+  duration plus that backoff. Ageing wakes the source's dispatchers when the record has a due time. A host settles a
+  lease you aged past its expiry up to its polling interval later. With `RecordAgeing.ForHost(host.Services)`, that
+  host settles it without waiting, so a test that waits for the settlement needs no short polling interval. Each call
+  commits on its own, so call it outside the test's open transactions. It is for tests only: it writes the framework's
+  fields outside the rules that keep them consistent.
 - **Due times of lease sources.** `LeaseOperations.ScheduleAsync(transaction, source, key, Due.Now)` makes a record
   due without ageing it.
 

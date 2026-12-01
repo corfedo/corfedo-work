@@ -39,6 +39,8 @@ internal sealed class WorkHost : IHostedService, IWorkHost
     private ProcessHeartbeat? heartbeat;
     private PassLoop? dispatchLoop;
     private PassLoop? expiryLoop;
+    // The expiry loop while it runs, for RecordAgeing.ForHost: null until its passes are added and once the host stops.
+    private PassLoop? runningExpiryLoop;
 
     public WorkHost(
         IServiceProvider services,
@@ -227,6 +229,8 @@ internal sealed class WorkHost : IHostedService, IWorkHost
             subscriptions.Add(signals.Subscribe(WorkTopics.Cancel, new Subscriber(Cancel, static () => { })));
         }
         dispatchLoop.Start();
+        // Published before the passes start, so that a wake after any pass's first read reaches it.
+        Volatile.Write(ref runningExpiryLoop, expiryLoop);
         expiryLoop.Start();
         foreach (var background in backgrounds)
         {
@@ -271,6 +275,7 @@ internal sealed class WorkHost : IHostedService, IWorkHost
         {
             return;
         }
+        Volatile.Write(ref runningExpiryLoop, null);
         await Task.WhenAll(backgrounds.Select(b => b.StopAsync()));
         if (dispatchLoop is not null)
         {
@@ -291,6 +296,13 @@ internal sealed class WorkHost : IHostedService, IWorkHost
             await heartbeat.StopAsync(cancellationToken);
         }
     }
+
+    /// <summary>
+    /// Makes every expiry pass of the running host read again, spread over the loop's start window, after a test moved
+    /// an expiry earlier (<see cref="Testing.RecordAgeing.ForHost"/>); nothing when the host is not running. Production
+    /// expiries only move later, so nothing else calls it.
+    /// </summary>
+    internal void WakeExpiryPasses() => Volatile.Read(ref runningExpiryLoop)?.WakeAll();
 
     private sealed class Subscriber(Action<string> received, Action resync) : ISignalSubscriber
     {
