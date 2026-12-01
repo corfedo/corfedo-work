@@ -167,7 +167,7 @@ Each guide maps the concepts and shows one job rewritten:
 
 ## Status and license
 
-This is version 0.12.0, and the API may change before 1.0. All packages support trimming and Native AOT except
+This is version 0.13.0, and the API may change before 1.0. All packages support trimming and Native AOT except
 `Corfedo.Work.EntityFrameworkCore`, `Corfedo.Work.SqlServer` and `Corfedo.Work.Conformance`, see
 [trimming and Native AOT](docs/guides/native-aot.md). Contributions are welcome through issues and pull requests;
 see [CONTRIBUTING](CONTRIBUTING.md).
