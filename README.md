@@ -22,10 +22,11 @@ process and no second database. It runs on PostgreSQL and SQL Server.
 
 Work is stored as rows in your database, and the processes that run it wake when a transaction makes it due.
 
-- **Crashed workers.** If a worker dies, another replica picks its work up when the short lease expires. You run no
+- **Crashed workers.** If a worker dies, another replica can reclaim its work when the short lease expires. You run no
   cleanup job for stuck work.
-- **Stale workers.** A worker that lost its lease can no longer commit, even if it keeps running.
-- **Prompt start.** Work starts as soon as the transaction that makes it due commits. If a wake-up is missed, it
+- **Stale workers.** A transaction that calls `GuardAsync` fails once the worker has lost its lease, even if the
+  worker keeps running.
+- **Prompt start.** The commit of a transaction that makes work due wakes the workers at once, and work starts as capacity allows. If a wake-up is missed, it
   starts later on a slower schedule.
 
 Jobs, cron schedules, leases on your own tables and reconciliation all work this way.
@@ -95,7 +96,7 @@ It is a good fit if you have seen any of these:
 
 Limits:
 
-- Work runs at least once. Writes to the same database are safe from a stale worker, but an email or an HTTP call
+- Work runs at least once. Writes to the same database that check the lease are safe from a stale worker, but an email or an HTTP call
   cannot be taken back. Deduplicate them with the run's stable execution id.
 - It is not a message bus and not a workflow engine that replays code.
 - It has no dashboard. Status, history and incidents are APIs and OpenTelemetry signals.
@@ -111,8 +112,7 @@ Limits:
 
 Each part works alone: signals need no framework tables, and leases need no jobs.
 
-A lease on your own table looks like this. The handler holds the row while it runs. `GuardAsync` throws in a transaction that writes after another worker took
-over:
+A lease on your own table looks like this. The handler holds the row while it runs. `GuardAsync` checks the lease in your transaction and throws if another worker took over:
 
 ```csharp
 public static readonly LeaseSource<long> Imports = LeaseSource.Define("imports",
