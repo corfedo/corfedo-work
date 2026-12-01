@@ -10,7 +10,9 @@ namespace Corfedo.Work.Testing;
 /// <remarks>
 /// It writes fields the framework owns outside of any rule; production code must not use it. Each call runs in a
 /// transaction of its own, so it waits for a transaction that holds the record's lock to end: age a record outside the
-/// test's own open transactions.
+/// test's own open transactions. A process's expiry pass learns a held lease's aged expiry at its next read, up to the
+/// polling interval or the lease duration later, since production expiries only move later; a test that waits for an
+/// aged lease's settlement runs its host with a short polling interval.
 /// </remarks>
 public sealed class RecordAgeing(IWorkStore store)
 {
