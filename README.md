@@ -18,23 +18,23 @@
 same transaction as the change that needs it, so a rollback leaves nothing behind. There is no broker, no scheduler
 process and no second database. It runs on PostgreSQL and SQL Server.
 
-## How it works
+## Leases, fences and wake-ups
 
-Every piece of work is a row with a lease, and every change wakes the processes that wait for it.
+Work is stored as rows in your database, and the processes that run it wake when a transaction makes it due.
 
-- **A row with a lease.** A worker claims a due row and holds it for a short lease, renewed while it runs. If the
-  worker dies, the lease expires and another replica picks the row up. No cleanup job resets stuck work.
-- **A fence on every write.** Each claim gets a new fence number. A worker that lost its lease can no longer commit,
-  even if it keeps running.
-- **A wake-up at commit.** When a transaction that makes work due commits, the processes that run it wake at once.
-  Polling stays as a slow fallback.
+- **Crashed workers.** If a worker dies, another replica picks its work up when the short lease expires. You run no
+  cleanup job for stuck work.
+- **Stale workers.** A worker that lost its lease can no longer commit, even if it keeps running.
+- **Prompt start.** Work starts as soon as the transaction that makes it due commits. If a wake-up is missed, it
+  starts later on a slower schedule.
 
-Jobs, cron schedules, leases on your own tables and reconciliation are all built on these three ideas.
+Jobs, cron schedules, leases on your own tables and reconciliation all work this way.
 
 ## A first job
 
 ```sh
 dotnet add package Corfedo.Work.PostgreSql   # or Corfedo.Work.SqlServer
+dotnet add package Npgsql.DependencyInjection   # PostgreSQL: registers the NpgsqlDataSource
 ```
 
 **Define the job:** its arguments, a definition with a stable key, and a handler.
@@ -57,7 +57,7 @@ public sealed class SendWelcome : IJobHandler<WelcomeArgs>
 }
 ```
 
-Arguments are stored as JSON. A definition with a policy (attempts, backoff, limits) also takes a revision: increase it
+Job arguments must serialize to JSON. A definition with a policy (attempts, backoff, limits) also takes a revision: increase it
 whenever the policy changes, so replicas on different releases agree on one policy.
 
 **Register the store and the job** in `Program.cs`. The store uses the `NpgsqlDataSource` in the container and creates
@@ -82,7 +82,7 @@ await transaction.CommitAsync(ct);
 `jobs` is `JobOperations` from dependency injection. With EF Core, add `Corfedo.Work.EntityFrameworkCore` and pass
 `db.Database.WorkTransaction()` instead; see [transactions](docs/guides/transactions.md).
 
-## Is it for you?
+## When Corfedo Work fits
 
 It is a good fit if you have seen any of these:
 
@@ -93,14 +93,14 @@ It is a good fit if you have seen any of these:
 - One tenant's backlog starved every other tenant.
 - A status column in your table drifted from the job framework's own state.
 
-It is not a fit for everything:
+Limits:
 
-- Work runs at least once. Fencing protects writes to the same database, but an email or an HTTP call cannot be
-  taken back, so handlers deduplicate them with the run's stable execution id.
+- Work runs at least once. Writes to the same database are safe from a stale worker, but an email or an HTTP call
+  cannot be taken back. Deduplicate them with the run's stable execution id.
 - It is not a message bus and not a workflow engine that replays code.
 - It has no dashboard. Status, history and incidents are APIs and OpenTelemetry signals.
 
-## What it does
+## Jobs, leases, reconciliation and signals
 
 | You want to | Use | Guide |
 |---|---|---|
@@ -111,7 +111,8 @@ It is not a fit for everything:
 
 Each part works alone: signals need no framework tables, and leases need no jobs.
 
-A lease on your own table looks like this. The handler holds the row while it runs, and every write checks the fence:
+A lease on your own table looks like this. The handler holds the row while it runs. `GuardAsync` throws in a transaction that writes after another worker took
+over:
 
 ```csharp
 public static readonly LeaseSource<long> Imports = LeaseSource.Define("imports",
@@ -156,8 +157,7 @@ Each guide maps the concepts and shows one job rewritten:
 - [Hangfire](docs/guides/migrating/hangfire.md): `Enqueue`, `Schedule` and `RecurringJob` become typed job requests.
 - [Quartz.NET](docs/guides/migrating/quartz.md): jobs, triggers and cron expressions, including the differences in cron
   syntax.
-- [TickerQ](docs/guides/migrating/tickerq.md): ticker functions, time and cron tickers. TickerQ is source-available
-  with paid tiers from its 5.x line; Corfedo Work is Apache-2.0 for everyone.
+- [TickerQ](docs/guides/migrating/tickerq.md): ticker functions, time and cron tickers.
 
 ## Documentation
 
@@ -167,10 +167,9 @@ Each guide maps the concepts and shows one job rewritten:
 
 ## Status and license
 
-This is version 0.12.0, and the API may change before 1.0. The packages are trimming- and Native AOT-compatible, except
-the EF Core adapter, since EF Core supports Native AOT only partly, the SQL Server store, since `Microsoft.Data.SqlClient`
-reports trimming and AOT warnings of its own, and the conformance suite, which is a test library.
-See [trimming and Native AOT](docs/guides/native-aot.md). Contributions are welcome through issues and pull requests;
+This is version 0.12.0, and the API may change before 1.0. All packages support trimming and Native AOT except
+`Corfedo.Work.EntityFrameworkCore`, `Corfedo.Work.SqlServer` and `Corfedo.Work.Conformance`, see
+[trimming and Native AOT](docs/guides/native-aot.md). Contributions are welcome through issues and pull requests;
 see [CONTRIBUTING](CONTRIBUTING.md).
 
 Corfedo Work is licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) for the reservation of Corfedo names,
